@@ -2,12 +2,11 @@
 """
 zotero_to_capacities.py
 -----------------------
-Sync selected Zotero references into Capacities as Weblinks (for items with
-a DOI/URL) or as structured Page entries appended to the Daily Note (for items
-without a resolvable URL).
+Sync selected Zotero references into Capacities as Weblinks.
 
-Requirements:
-    pip install requests pyzotero
+Items with a DOI or URL are synced as Weblinks in Capacities, with title,
+description (abstract), tags, and a metadata notes block. Items with neither
+a DOI nor a URL are skipped.
 
 Usage:
     python zotero_to_capacities.py --help
@@ -22,7 +21,7 @@ Examples:
     # Sync the N most recently added items
     python zotero_to_capacities.py --recent 20
 
-    # Dry run — show what would be synced without writing to Capacities
+    # Dry run -- show what would be synced without writing to Capacities
     python zotero_to_capacities.py --collection "My Reading List" --dry-run
 
     # Sync only items not yet synced (tracked in a local state file)
@@ -31,6 +30,7 @@ Examples:
 Configuration:
     Either pass credentials as arguments, or set environment variables:
         ZOTERO_USER_ID       Your Zotero numeric user ID
+        ZOTERO_USERNAME      Your Zotero username/slug (e.g. jones9876) -- used for web links
         ZOTERO_API_KEY       Your Zotero API key
         CAPACITIES_TOKEN     Your Capacities Bearer token
         CAPACITIES_SPACE_ID  Your Capacities Space ID (UUID)
@@ -117,7 +117,8 @@ def item_tags(item_data: dict) -> list[str]:
     return [t["tag"] for t in item_data.get("tags", []) if t.get("tag")]
 
 
-def build_markdown_notes(item_data: dict, zotero_key: str) -> str:
+def build_markdown_notes(item_data: dict, zotero_key: str,
+                         zotero_username: str = "", col_key: str = "") -> str:
     """Build a rich markdown notes block from Zotero item metadata."""
     lines = []
 
@@ -165,7 +166,12 @@ def build_markdown_notes(item_data: dict, zotero_key: str) -> str:
             abstract = abstract[:997] + "..."
         lines.append(f"\n**Abstract:**\n{abstract}")
 
-    zotero_web = f"https://www.zotero.org/items/{zotero_key}"
+    if zotero_username and col_key:
+        zotero_web = f"https://www.zotero.org/{zotero_username}/collections/{col_key}/items/{zotero_key}"
+    elif zotero_username:
+        zotero_web = f"https://www.zotero.org/{zotero_username}/items/{zotero_key}"
+    else:
+        zotero_web = f"https://www.zotero.org/items/{zotero_key}"
     lines.append(f"\n**Zotero:** [Open in Zotero Web]({zotero_web})")
 
     return "\n".join(lines)
@@ -227,10 +233,11 @@ class CapacitiesClient:
 # ---------------------------------------------------------------------------
 
 def sync_item(item: dict, cap: CapacitiesClient, state: dict,
-              skip_synced: bool, dry_run: bool) -> str:
+              skip_synced: bool, dry_run: bool,
+              zotero_username: str = "", col_key: str = "") -> str:
     """
     Sync a single Zotero item to Capacities.
-    Returns: 'skipped', 'synced_weblink', 'synced_daily_note', 'failed'
+    Returns: 'skipped', 'synced_weblink', 'failed'
     """
     data = item.get("data", {})
     key = item.get("key", "")
@@ -245,7 +252,7 @@ def sync_item(item: dict, cap: CapacitiesClient, state: dict,
 
     # Skip already synced items
     if skip_synced and key in state:
-        print(f"  ⏭  Skipping (already synced): {title[:70]}")
+        print(f"  Skipping (already synced): {title[:70]}")
         return "skipped"
 
     authors = authors_string(data)
@@ -253,7 +260,7 @@ def sync_item(item: dict, cap: CapacitiesClient, state: dict,
     url = item_url(data)
     tags = item_tags(data)
     abstract = data.get("abstractNote", "").strip()
-    notes_md = build_markdown_notes(data, key)
+    notes_md = build_markdown_notes(data, key, zotero_username=zotero_username, col_key=col_key)
 
     if dry_run:
         method = "weblink" if url else "daily-note"
@@ -261,10 +268,10 @@ def sync_item(item: dict, cap: CapacitiesClient, state: dict,
         return "skipped"
 
     if not url:
-        print(f"  ⏭  Skipping (no URL or DOI): {display_title[:70]}")
+        print(f"  Skipping (no URL or DOI): {display_title[:70]}")
         return "skipped"
 
-    print(f"  🔗 Syncing as weblink: {display_title[:70]}")
+    print(f"  Syncing: {display_title[:70]}")
     result = cap.save_weblink(
         url=url,
         title=display_title[:500],
@@ -281,6 +288,7 @@ def sync_item(item: dict, cap: CapacitiesClient, state: dict,
 def run(args):
     # Resolve credentials
     zotero_user_id = args.zotero_user_id or os.environ.get("ZOTERO_USER_ID")
+    zotero_username = args.zotero_username or os.environ.get("ZOTERO_USERNAME", "")
     zotero_api_key = args.zotero_api_key or os.environ.get("ZOTERO_API_KEY")
     cap_token = args.capacities_token or os.environ.get("CAPACITIES_TOKEN")
     cap_space_id = args.capacities_space_id or os.environ.get("CAPACITIES_SPACE_ID")
@@ -304,8 +312,9 @@ def run(args):
     zot = zotero.Zotero(zotero_user_id, "user", zotero_api_key)
 
     # Fetch items based on filter
-    print("\n📚 Fetching items from Zotero...")
+    print("\nFetching items from Zotero...")
     items = []
+    col_key = ""
 
     if args.collection:
         # Find collection by name
@@ -368,11 +377,12 @@ def run(args):
     state = load_state()
 
     # Sync
-    counts = {"synced_weblink": 0, "synced_daily_note": 0, "failed": 0, "skipped": 0}
+    counts = {"synced_weblink": 0, "failed": 0, "skipped": 0}
     for i, item in enumerate(items, 1):
         title = item.get("data", {}).get("title", "(Untitled)")
         print(f"[{i}/{len(items)}] {title[:80]}")
-        result = sync_item(item, cap, state, args.skip_synced, args.dry_run)
+        result = sync_item(item, cap, state, args.skip_synced, args.dry_run,
+                           zotero_username=zotero_username, col_key=col_key)
         counts[result] = counts.get(result, 0) + 1
 
         # Small delay between items to be polite to both APIs
@@ -384,7 +394,7 @@ def run(args):
         save_state(state)
 
     # Summary
-    print(f"\n✅ Done!")
+    print(f"\nDone.")
     print(f"   Weblinks created : {counts['synced_weblink']}")
     print(f"   Skipped          : {counts['skipped']}")
     print(f"   Failed           : {counts['failed']}")
@@ -424,6 +434,8 @@ def main():
     creds = parser.add_argument_group("credentials (can also use environment variables)")
     creds.add_argument("--zotero-user-id", metavar="ID",
         help="Zotero numeric user ID (env: ZOTERO_USER_ID)")
+    creds.add_argument("--zotero-username", metavar="NAME",
+        help="Zotero username/slug for web links, e.g. jones9876 (env: ZOTERO_USERNAME)")
     creds.add_argument("--zotero-api-key", metavar="KEY",
         help="Zotero API key (env: ZOTERO_API_KEY)")
     creds.add_argument("--capacities-token", metavar="TOKEN",

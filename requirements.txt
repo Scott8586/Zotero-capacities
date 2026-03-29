@@ -1,0 +1,2 @@
+requests==2.31.0
+pyzotero==1.11.0
